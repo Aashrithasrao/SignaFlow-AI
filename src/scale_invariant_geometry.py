@@ -108,9 +108,11 @@ def analyze_hand_geometry(hand_lms) -> Optional[Dict[str, float]]:
         and d_ring_thumb < 0.65
     )
     is_c_hand = (
-        0.50 <= index_ext <= 0.85
-        and 0.50 <= mid_ext <= 0.85
-        and 0.45 <= d_index_thumb <= 0.90
+        0.35 <= index_ext <= 0.80
+        and 0.35 <= mid_ext <= 0.80
+        and 0.25 <= d_index_thumb <= 0.80
+        and not is_flat_open
+        and not is_fist
     )
 
     return {
@@ -172,6 +174,7 @@ def analyze_spatial_zones(hand_geo: Dict, pose_lms) -> Dict[str, bool]:
 
     chin_y = nose.y + 0.35 * (mid_sh_y - nose.y)
     forehead_y = nose.y - 0.20 * (mid_sh_y - nose.y)
+    throat_bottom_y = mid_sh_y + 0.12 * shoulder_scale
     chest_bottom_y = mid_sh_y + 0.85 * shoulder_scale
 
     hand_x = hand_geo["wrist_x"]
@@ -187,9 +190,13 @@ def analyze_spatial_zones(hand_geo: Dict, pose_lms) -> Dict[str, bool]:
         (hand_y <= chin_y + 0.15 * shoulder_scale)
         and (abs(hand_x - nose.x) >= 0.30 * shoulder_scale)
     )
+    is_throat = (
+        (chin_y < hand_y <= throat_bottom_y)
+        and (abs(hand_x - mid_sh_x) < 0.30 * shoulder_scale)
+    )
     is_chest = (
-        (chin_y < hand_y <= chest_bottom_y)
-        and (abs(hand_x - mid_sh_x) < 0.70 * shoulder_scale)
+        (mid_sh_y < hand_y <= chest_bottom_y)
+        and (abs(hand_x - mid_sh_x) < 0.65 * shoulder_scale)
     )
     is_neutral = hand_y > chin_y
 
@@ -197,6 +204,7 @@ def analyze_spatial_zones(hand_geo: Dict, pose_lms) -> Dict[str, bool]:
         "is_forehead": is_forehead,
         "is_mouth_chin": is_mouth_chin,
         "is_ear_temple": is_ear_temple,
+        "is_throat": is_throat,
         "is_chest": is_chest,
         "is_neutral": is_neutral,
     }
@@ -209,12 +217,12 @@ def apply_scale_invariant_corroboration(
 ) -> np.ndarray:
     """
     Applies scale-invariant geometric corroboration across all 50 ASL vocabulary classes.
-    Adjusts raw model probabilities with anatomical boundary constraints.
+    Uses soft multiplicative corroboration to assist the 1D-CNN + BiLSTM model
+    without destructively overwriting valid neural predictions.
     """
     if result is None:
         return probabilities
 
-    # Collect active hands
     hands = [h for h in [result.right_hand_landmarks, result.left_hand_landmarks] if h]
     if not hands:
         return probabilities
@@ -222,182 +230,229 @@ def apply_scale_invariant_corroboration(
     probs = probabilities.copy()
     num_hands = len(hands)
 
-    # Analyze first dominant hand
     hand_geo = analyze_hand_geometry(hands[0])
     if hand_geo is None:
         return probabilities
 
     zones = analyze_spatial_zones(hand_geo, result.pose_landmarks)
 
-    def get_idx(sign_name: str) -> int:
-        return classes.index(sign_name) if sign_name in classes else -1
+    def idx(name: str) -> int:
+        return classes.index(name) if name in classes else -1
 
-    # Indices for critical signs
-    yes_idx = get_idx("yes")
-    no_idx = get_idx("no")
-    go_idx = get_idx("go")
-    please_idx = get_idx("please")
-    dad_idx = get_idx("dad")
-    mom_idx = get_idx("mom")
-    water_idx = get_idx("water")
-    food_idx = get_idx("food")
-    drink_idx = get_idx("drink")
-    thankyou_idx = get_idx("thankyou")
-    hello_idx = get_idx("hello")
-    hear_idx = get_idx("hear")
-    listen_idx = get_idx("listen")
-    hungry_idx = get_idx("hungry")
-    thirsty_idx = get_idx("thirsty")
-    fine_idx = get_idx("fine")
-    happy_idx = get_idx("happy")
-    sad_idx = get_idx("sad")
-    boy_idx = get_idx("boy")
-    girl_idx = get_idx("girl")
-    now_idx = get_idx("now")
-    stay_idx = get_idx("stay")
-    same_idx = get_idx("same")
-    later_idx = get_idx("later")
-    look_idx = get_idx("look")
-    see_idx = get_idx("see")
-    have_idx = get_idx("have")
-    book_idx = get_idx("book")
-    close_idx = get_idx("close")
-    open_idx = get_idx("open")
-    wait_idx = get_idx("wait")
+    # ── Pre-fetch all 50 class indices ────────────────────────────────────────
+    i_bad      = idx("bad");      i_better   = idx("better");   i_book     = idx("book")
+    i_boy      = idx("boy");      i_close    = idx("close");    i_dad      = idx("dad")
+    i_drink    = idx("drink");    i_every    = idx("every");    i_fine     = idx("fine")
+    i_first    = idx("first");    i_food     = idx("food");     i_girl     = idx("girl")
+    i_give     = idx("give");     i_go       = idx("go");       i_happy    = idx("happy")
+    i_have     = idx("have");     i_hear     = idx("hear");     i_hello    = idx("hello")
+    i_home     = idx("home");     i_hungry   = idx("hungry");   i_later    = idx("later")
+    i_listen   = idx("listen");   i_look     = idx("look");     i_man      = idx("man")
+    i_mom      = idx("mom");      i_morning  = idx("morning");  i_night    = idx("night")
+    i_no       = idx("no");       i_now      = idx("now");      i_open     = idx("open")
+    i_outside  = idx("outside");  i_please   = idx("please");   i_read     = idx("read")
+    i_sad      = idx("sad");      i_same     = idx("same");     i_say      = idx("say")
+    i_see      = idx("see");      i_sleep    = idx("sleep");    i_stay     = idx("stay")
+    i_talk     = idx("talk");     i_thankyou = idx("thankyou"); i_thirsty  = idx("thirsty")
+    i_tomorrow = idx("tomorrow"); i_wait     = idx("wait");     i_wake     = idx("wake")
+    i_water    = idx("water");    i_where    = idx("where");    i_who      = idx("who")
+    i_why      = idx("why");      i_yes      = idx("yes")
+
+    G = hand_geo
+    Z = zones
 
     # =========================================================================
-    # 1. NEUTRAL SPACE GESTURES (YES, NO, GO, NOW, STAY, SAME, LATER, LOOK/SEE)
-    # =========================================================================
-
-    # YES (Closed S-fist in neutral space)
-    if hand_geo["is_fist"]:
-        if yes_idx >= 0:
-            probs[yes_idx] = max(probs[yes_idx] * 2.5, 0.50)
-            if no_idx >= 0: probs[no_idx] *= 0.08
-            if go_idx >= 0: probs[go_idx] *= 0.08
-            if please_idx >= 0: probs[please_idx] *= 0.08
-
-    # NO (Duck-beak pinch snapping onto thumb)
-    elif hand_geo["is_duck_beak"]:
-        if no_idx >= 0:
-            probs[no_idx] = max(probs[no_idx] * 2.5, 0.50)
-            if yes_idx >= 0: probs[yes_idx] *= 0.08
-            if go_idx >= 0: probs[go_idx] *= 0.08
-            if please_idx >= 0: probs[please_idx] *= 0.08
-
-    # GO (Index extended, middle/pinky curled, index far from thumb)
-    elif hand_geo["is_pointing"] and not zones["is_ear_temple"] and not zones["is_mouth_chin"]:
-        if go_idx >= 0:
-            probs[go_idx] = max(probs[go_idx] * 2.5, 0.50)
-            if no_idx >= 0: probs[no_idx] *= 0.08
-            if yes_idx >= 0: probs[yes_idx] *= 0.08
-            if please_idx >= 0: probs[please_idx] *= 0.08
-
-    # LOOK / SEE (V-peace sign pointing away from eyes)
-    elif hand_geo["is_v_sign"]:
-        if see_idx >= 0: probs[see_idx] = max(probs[see_idx] * 2.0, 0.45)
-        if look_idx >= 0: probs[look_idx] = max(probs[look_idx] * 2.0, 0.45)
-        if no_idx >= 0: probs[no_idx] *= 0.10
-        if yes_idx >= 0: probs[yes_idx] *= 0.10
-
-    # NOW / STAY / SAME (Y-handshape: thumb & pinky extended)
-    elif hand_geo["is_y_hand"]:
-        for y_idx in [now_idx, stay_idx, same_idx]:
-            if y_idx >= 0:
-                probs[y_idx] = max(probs[y_idx] * 2.0, 0.40)
-        if yes_idx >= 0: probs[yes_idx] *= 0.10
-        if no_idx >= 0: probs[no_idx] *= 0.10
-
-    # LATER (L-handshape: thumb & index at 90 deg)
-    elif hand_geo["is_l_hand"]:
-        if later_idx >= 0:
-            probs[later_idx] = max(probs[later_idx] * 2.2, 0.45)
-
-    # =========================================================================
-    # 2. FOREHEAD ZONE GESTURES (DAD, BOY, HELLO)
-    # =========================================================================
-    if zones["is_forehead"]:
-        # DAD: Open 5-hand at forehead
-        if hand_geo["is_flat_open"] and dad_idx >= 0:
-            probs[dad_idx] = max(probs[dad_idx] * 2.5, 0.50)
-            if mom_idx >= 0: probs[mom_idx] *= 0.05
-            if please_idx >= 0: probs[please_idx] *= 0.05
-        # BOY: Pinched near forehead
-        elif (hand_geo["is_pinched"] or hand_geo["is_duck_beak"]) and boy_idx >= 0:
-            probs[boy_idx] = max(probs[boy_idx] * 2.2, 0.45)
-        # HELLO: Open hand near temple/forehead
-        elif hand_geo["is_flat_open"] and hello_idx >= 0:
-            probs[hello_idx] = max(probs[hello_idx] * 2.0, 0.45)
-
-    # =========================================================================
-    # 3. MOUTH & CHIN ZONE GESTURES (MOM, WATER, FOOD, DRINK, THANKYOU, THIRSTY)
-    # =========================================================================
-    elif zones["is_mouth_chin"]:
-        # MOM: Open 5-hand touching chin/jaw
-        if hand_geo["is_flat_open"] and mom_idx >= 0:
-            probs[mom_idx] = max(probs[mom_idx] * 2.5, 0.50)
-            if dad_idx >= 0: probs[dad_idx] *= 0.05
-            if please_idx >= 0: probs[please_idx] *= 0.05
-        # WATER: "W" 3-finger shape tapping chin
-        elif hand_geo["is_w_sign"] and water_idx >= 0:
-            probs[water_idx] = max(probs[water_idx] * 2.5, 0.55)
-            if food_idx >= 0: probs[food_idx] *= 0.10
-            if drink_idx >= 0: probs[drink_idx] *= 0.10
-        # FOOD: Pinched fingertips to mouth
-        elif hand_geo["is_pinched"] and food_idx >= 0:
-            probs[food_idx] = max(probs[food_idx] * 2.5, 0.55)
-            if water_idx >= 0: probs[water_idx] *= 0.10
-        # DRINK: Cup / C-hand near mouth
-        elif hand_geo["is_c_hand"] and drink_idx >= 0:
-            probs[drink_idx] = max(probs[drink_idx] * 2.2, 0.45)
-        # THANKYOU: Flat hand from chin forward
-        elif hand_geo["is_flat_open"] and thankyou_idx >= 0:
-            probs[thankyou_idx] = max(probs[thankyou_idx] * 2.0, 0.45)
-        # THIRSTY: Pointing index tracing down throat
-        elif hand_geo["is_pointing"] and thirsty_idx >= 0:
-            probs[thirsty_idx] = max(probs[thirsty_idx] * 2.4, 0.50)
-
-    # =========================================================================
-    # 4. EAR / TEMPLE ZONE (HEAR, LISTEN)
-    # =========================================================================
-    elif zones["is_ear_temple"]:
-        if hand_geo["is_pointing"] and hear_idx >= 0:
-            probs[hear_idx] = max(probs[hear_idx] * 2.5, 0.50)
-            if go_idx >= 0: probs[go_idx] *= 0.10
-        elif listen_idx >= 0:
-            probs[listen_idx] = max(probs[listen_idx] * 2.2, 0.45)
-
-    # =========================================================================
-    # 5. CHEST ZONE (PLEASE, HAPPY, HUNGRY, FINE, HAVE)
-    # =========================================================================
-    elif zones["is_chest"]:
-        # PLEASE: Open palm on chest
-        if hand_geo["is_flat_open"]:
-            if please_idx >= 0:
-                probs[please_idx] = max(probs[please_idx] * 2.5, 0.50)
-                if dad_idx >= 0: probs[dad_idx] *= 0.05
-                if mom_idx >= 0: probs[mom_idx] *= 0.05
-                if no_idx >= 0: probs[no_idx] *= 0.08
-                if yes_idx >= 0: probs[yes_idx] *= 0.08
-            if happy_idx >= 0:
-                probs[happy_idx] = max(probs[happy_idx] * 1.8, 0.40)
-            if fine_idx >= 0:
-                probs[fine_idx] = max(probs[fine_idx] * 1.8, 0.40)
-        # HUNGRY: C-hand sliding down chest
-        elif hand_geo["is_c_hand"] and hungry_idx >= 0:
-            probs[hungry_idx] = max(probs[hungry_idx] * 2.2, 0.45)
-
-    # =========================================================================
-    # 6. TWO-HANDED GESTURES (BOOK, CLOSE, OPEN, WAIT)
+    # 1. TWO-HANDED GESTURES (book, open, close, wait, read, morning, every, night, give, same)
     # =========================================================================
     if num_hands >= 2:
-        for idx in [book_idx, close_idx, open_idx, wait_idx]:
-            if idx >= 0:
-                probs[idx] = max(probs[idx] * 1.8, 0.38)
+        # Penalize strictly single-handed face signs
+        if i_sleep >= 0:    probs[i_sleep]    *= 0.05  # SLEEP is 1-handed face sign!
+        if i_thirsty >= 0:  probs[i_thirsty]  *= 0.15  # THIRSTY is 1-handed throat sign!
+        if i_say >= 0:      probs[i_say]      *= 0.15  # SAY is 1-handed chin sign!
+        if i_sad >= 0:      probs[i_sad]      *= 0.30  # MORNING vs SAD separation
 
-    # Normalize softmax probabilities to sum to 1.0
-    sum_p = np.sum(probs)
-    if sum_p > 1e-6:
-        probs = probs / sum_p
+        # EVERY: two A-fists brushing downward knuckles
+        if G["is_fist"]:
+            if i_every >= 0:    probs[i_every]    *= 2.5
+            if i_sleep >= 0:    probs[i_sleep]    *= 0.05
+            if i_book >= 0:     probs[i_book]     *= 0.15
+
+        # READ: non-dominant palm flat, dominant hand V-sign (two eyes) scanning it!
+        elif G["is_v_sign"]:
+            if i_read >= 0:     probs[i_read]     *= 2.6
+            if i_book >= 0:     probs[i_book]     *= 0.20
+            if i_see >= 0:      probs[i_see]      *= 0.25
+            if i_look >= 0:     probs[i_look]     *= 0.25
+
+        # FLAT OPEN TWO-HANDED SIGNS (book, open, close, morning)
+        elif G["is_flat_open"]:
+            # BOOK: Two flat hands opening like a book
+            if i_book >= 0:     probs[i_book]     *= 2.4
+            if i_open >= 0:     probs[i_open]     *= 2.0
+            if i_close >= 0:    probs[i_close]    *= 2.0
+            if i_morning >= 0:  probs[i_morning]  *= 1.8
+            if i_wait >= 0:     probs[i_wait]     *= 0.20
+            if i_sad >= 0:      probs[i_sad]      *= 0.15
+
+        # WAIT: Two hands open with wiggling spread fingers (not flat-open, not fist)
+        elif not G["is_flat_open"] and not G["is_fist"]:
+            if i_wait >= 0:     probs[i_wait]     *= 2.4
+            if i_book >= 0:     probs[i_book]     *= 0.20
+            if i_morning >= 0:  probs[i_morning]  *= 0.20
+
+        # GIVE: two flat-O hands extending forward
+        elif G["is_pinched"] or G["is_duck_beak"]:
+            if i_give >= 0:     probs[i_give]     *= 2.2
+            if i_food >= 0:     probs[i_food]     *= 0.20
+
+        # SAME: two parallel index fingers pointing together
+        elif G["is_pointing"]:
+            if i_same >= 0:     probs[i_same]     *= 2.5
+            if i_go >= 0:       probs[i_go]       *= 0.20
+
+        # NIGHT: dominant hand curving down over non-dominant forearm
+        if i_night >= 0:
+            probs[i_night] *= 1.8
+
+    # =========================================================================
+    # 2. SINGLE-HANDED GESTURES (num_hands == 1)
+    # =========================================================================
+    else:
+        # Two-handed signs get penalized when only 1 hand is present
+        if i_every >= 0:    probs[i_every]    *= 0.10  # EVERY requires two hands
+        if i_book >= 0:     probs[i_book]     *= 0.15  # BOOK requires two hands
+        if i_read >= 0:     probs[i_read]     *= 0.15  # READ requires two hands
+        if i_morning >= 0:  probs[i_morning]  *= 0.20  # MORNING requires two hands
+        if i_open >= 0:     probs[i_open]     *= 0.25  # OPEN requires two hands
+        if i_close >= 0:    probs[i_close]    *= 0.25  # CLOSE requires two hands
+
+        # ── ZONE: FOREHEAD (dad, boy, hello, man) ─────────────────────────────
+        if Z["is_forehead"]:
+            if G["is_flat_open"]:
+                if i_dad >= 0:      probs[i_dad]      *= 2.6
+                if i_mom >= 0:      probs[i_mom]      *= 0.05
+                if i_boy >= 0:      probs[i_boy]      *= 0.20
+                if i_girl >= 0:     probs[i_girl]     *= 0.05
+                if i_please >= 0:   probs[i_please]   *= 0.05
+            elif G["is_pinched"] or G["is_duck_beak"]:
+                if i_boy >= 0:      probs[i_boy]      *= 2.6
+                if i_dad >= 0:      probs[i_dad]      *= 0.15
+                if i_girl >= 0:     probs[i_girl]     *= 0.05
+
+        # ── ZONE: EAR / TEMPLE (hear, listen, why, wake) ──────────────────────
+        elif Z["is_ear_temple"]:
+            if G["is_pointing"]:
+                if i_hear >= 0:     probs[i_hear]     *= 2.8
+                if i_listen >= 0:   probs[i_listen]   *= 0.10
+            elif G["is_flat_open"] or G["is_c_hand"]:
+                if i_listen >= 0:   probs[i_listen]   *= 2.8
+                if i_hear >= 0:     probs[i_hear]     *= 0.10
+
+        # ── ZONE: MOUTH / CHIN (drink, mom, water, food, girl, say, thankyou) ─
+        elif Z["is_mouth_chin"]:
+            if G["is_c_hand"]:
+                # DRINK vs MOM
+                if i_drink >= 0:    probs[i_drink]    *= 2.8
+                if i_mom >= 0:      probs[i_mom]      *= 0.06
+                if i_water >= 0:    probs[i_water]    *= 0.10
+                if i_food >= 0:     probs[i_food]     *= 0.10
+                if i_please >= 0:   probs[i_please]   *= 0.05
+            elif G["is_flat_open"]:
+                if i_mom >= 0:      probs[i_mom]      *= 2.8
+                if i_drink >= 0:    probs[i_drink]    *= 0.06
+                if i_dad >= 0:      probs[i_dad]      *= 0.05
+                if i_thankyou >= 0: probs[i_thankyou] *= 2.0
+            elif G["is_w_sign"]:
+                if i_water >= 0:    probs[i_water]    *= 2.8
+                if i_drink >= 0:    probs[i_drink]    *= 0.08
+                if i_mom >= 0:      probs[i_mom]      *= 0.08
+            elif G["is_pinched"]:
+                if i_food >= 0:     probs[i_food]     *= 2.8
+                if i_drink >= 0:    probs[i_drink]    *= 0.08
+                if i_give >= 0:     probs[i_give]     *= 0.10
+            elif G["is_pointing"]:
+                if i_say >= 0:      probs[i_say]      *= 2.6
+                if i_thirsty >= 0:  probs[i_thirsty]  *= 0.10
+                if i_mom >= 0:      probs[i_mom]      *= 0.08
+            elif G["is_fist"]:
+                if i_girl >= 0:     probs[i_girl]     *= 2.6
+                if i_boy >= 0:      probs[i_boy]      *= 0.08
+
+        # ── ZONE: THROAT (thirsty) ────────────────────────────────────────────
+        elif Z["is_throat"]:
+            if G["is_pointing"]:
+                if i_thirsty >= 0:  probs[i_thirsty]  *= 2.8
+                if i_please >= 0:   probs[i_please]   *= 0.06
+                if i_go >= 0:       probs[i_go]       *= 0.15
+                if i_say >= 0:      probs[i_say]      *= 0.10
+
+        # ── ZONE: CHEST (please, happy, hungry, fine, sad, sleep) ─────────────
+        elif Z["is_chest"]:
+            if G["is_flat_open"]:
+                if i_please >= 0:   probs[i_please]   *= 2.2
+                if i_happy >= 0:    probs[i_happy]    *= 1.8
+                if i_fine >= 0:     probs[i_fine]     *= 1.8
+                if i_sad >= 0:      probs[i_sad]      *= 1.8
+                if i_thirsty >= 0:  probs[i_thirsty]  *= 0.08
+            elif G["is_c_hand"]:
+                if i_hungry >= 0:   probs[i_hungry]   *= 2.5
+                if i_please >= 0:   probs[i_please]   *= 0.15
+            elif G["is_pinched"] or G["is_duck_beak"]:
+                if i_sleep >= 0:    probs[i_sleep]    *= 2.2
+
+        # ── NEUTRAL / GENERAL SIGNING SPACE (yes, no, go, now, stay, same, etc.)
+        # Evaluated for ALL gestures in front of the body!
+        if G["is_fist"]:
+            # YES — fist nod in neutral space
+            if i_yes >= 0:      probs[i_yes]      *= 2.6
+            if i_no >= 0:       probs[i_no]       *= 0.10
+            if i_go >= 0:       probs[i_go]       *= 0.10
+            if i_please >= 0:   probs[i_please]   *= 0.10
+            if i_have >= 0:     probs[i_have]     *= 0.30
+
+        elif G["is_duck_beak"]:
+            # NO — duck beak snap in neutral space
+            if i_no >= 0:       probs[i_no]       *= 2.8
+            if i_yes >= 0:      probs[i_yes]      *= 0.10
+            if i_go >= 0:       probs[i_go]       *= 0.10
+            if i_please >= 0:   probs[i_please]   *= 0.10
+            if i_have >= 0:     probs[i_have]     *= 0.10
+
+        elif G["is_pointing"]:
+            # GO / WHERE / SEE
+            if not Z["is_throat"] and not Z["is_mouth_chin"] and not Z["is_ear_temple"]:
+                if i_go >= 0:       probs[i_go]       *= 2.6
+                if i_where >= 0:    probs[i_where]    *= 2.0
+                if i_thirsty >= 0:  probs[i_thirsty]  *= 0.10
+                if i_please >= 0:   probs[i_please]   *= 0.05
+
+        elif G["is_y_hand"]:
+            # NOW / STAY / SAME
+            if i_now >= 0:      probs[i_now]      *= 2.2
+            if i_stay >= 0:     probs[i_stay]     *= 2.2
+            if i_same >= 0:     probs[i_same]     *= 2.0
+            if i_yes >= 0:      probs[i_yes]      *= 0.10
+            if i_no >= 0:       probs[i_no]       *= 0.10
+
+        elif G["is_l_hand"]:
+            # LATER
+            if i_later >= 0:    probs[i_later]    *= 2.5
+
+        elif G["is_v_sign"]:
+            # SEE / LOOK (single hand pointing forward)
+            if i_see >= 0:      probs[i_see]      *= 2.2
+            if i_look >= 0:     probs[i_look]     *= 2.2
+            if i_read >= 0:     probs[i_read]     *= 0.20
+
+        elif G["is_flat_open"]:
+            # BAD / THANKYOU moving away in neutral
+            if not Z["is_forehead"] and not Z["is_ear_temple"]:
+                if i_bad >= 0:      probs[i_bad]      *= 2.0
+                if i_thankyou >= 0: probs[i_thankyou] *= 1.8
+
+    # ── Normalize ─────────────────────────────────────────────────────────────
+    total = np.sum(probs)
+    if total > 1e-6:
+        probs = probs / total
 
     return probs

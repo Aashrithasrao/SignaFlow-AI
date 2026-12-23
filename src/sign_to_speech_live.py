@@ -1,49 +1,249 @@
 import sys
+import os
 import json
 import time
-from collections import deque
+from collections import deque, Counter
 from pathlib import Path
+
+# Force UTF-8 encoding on Windows console to prevent charmap UnicodeEncodeErrors
+if sys.platform.startswith("win"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# Fix Windows OpenCV MSMF backend stride / hardware transformation bugs with attached USB cameras
+os.environ["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
+os.environ["OPENCV_VIDEOIO_PRIORITY_MSMF"] = "0"
+os.environ["PYTHONIOENCODING"] = "utf-8"
 
 import cv2
 import numpy as np
 import tensorflow as tf
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
 from src.camera_landmarks import CameraLandmarkExtractor
 from src.preprocess_landmarks import normalize_sequence
 from src.scale_invariant_geometry import apply_scale_invariant_corroboration
 
-
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-HYBRID_MODEL_PATH = PROJECT_ROOT / "models/sign_model_50_hybrid_cnn.keras"
-V3_MODEL_PATH = PROJECT_ROOT / "models/sign_model_50_v3.keras"
-MODEL_PATH = HYBRID_MODEL_PATH if HYBRID_MODEL_PATH.exists() else V3_MODEL_PATH
-CLASSES_PATH = PROJECT_ROOT / "dataset/processed/classes.npy"
-
 RUNTIME_DIR = PROJECT_ROOT / "runtime"
 RESULT_PATH = RUNTIME_DIR / "sign_result.json"
+
+# ============================================================
+# 10 SCENARIO MODEL CONFIGURATIONS
+# ============================================================
+
+MODELS_CONFIG = {
+    "1": {
+        "name": "Greeting & Social Check-in",
+        "sentence": "HELLO FINE HAPPY",
+        "target_words": ["HELLO", "FINE", "HAPPY"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_1.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_1.npy",
+        "threshold": 0.40,
+        "hints": [
+            "HELLO: Wave open hand by ear/temple",
+            "FINE:  Open-5 hand, thumb on chest",
+            "HAPPY: Open hand patting chest up",
+        ],
+        "full_translation": "Hello! I am doing fine and feeling happy.",
+        "partial_translations": {
+            ("HELLO",): "Hello!",
+            ("HELLO", "FINE"): "Hello, I am doing fine.",
+            ("FINE", "HAPPY"): "I am fine and happy.",
+            ("HAPPY",): "Feeling happy.",
+        },
+    },
+    "2": {
+        "name": "Dining & Thirst (Everyday Needs)",
+        "sentence": "HUNGRY DRINK YES",
+        "target_words": ["HUNGRY", "DRINK", "YES"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_2.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_2.npy",
+        "threshold": 0.40,
+        "hints": [
+            "HUNGRY: C-hand sliding down chest/torso",
+            "DRINK:  C-hand tilted up to mouth like cup",
+            "YES:    S-fist nodding up and down",
+        ],
+        "full_translation": "I am hungry and need a drink, yes.",
+        "partial_translations": {
+            ("HUNGRY",): "I am hungry.",
+            ("DRINK",): "I need a drink.",
+            ("YES",): "Yes.",
+            ("HUNGRY", "DRINK"): "Hungry and thirsty.",
+            ("DRINK", "YES"): "A drink, yes please.",
+        },
+    },
+    "3": {
+        "name": "Departure & Going Home",
+        "sentence": "YES GO HOME",
+        "target_words": ["YES", "GO", "HOME"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_3.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_3.npy",
+        "threshold": 0.40,
+        "hints": [
+            "YES:  S-fist nodding up and down",
+            "GO:   Two index fingers pointing out",
+            "HOME: Flat-O tapping mouth then ear",
+        ],
+        "full_translation": "Yes, let us go home.",
+        "partial_translations": {
+            ("YES",): "Yes.",
+            ("YES", "GO"): "Yes, let's go.",
+            ("GO", "HOME"): "Going home.",
+            ("HOME",): "Home.",
+        },
+    },
+    "4": {
+        "name": "Making Plans & Inquiring",
+        "sentence": "TOMORROW GO WHERE",
+        "target_words": ["TOMORROW", "GO", "WHERE"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_4.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_4.npy",
+        "threshold": 0.40,
+        "hints": [
+            "TOMORROW: Thumb forward along cheek",
+            "GO:       Index fingers pointing out",
+            "WHERE:    Open palms shaking side-to-side",
+        ],
+        "full_translation": "Where are we going tomorrow?",
+        "partial_translations": {
+            ("TOMORROW", "GO"): "Going tomorrow.",
+            ("GO", "WHERE"): "Where to go?",
+            ("TOMORROW", "WHERE"): "Where tomorrow?",
+            ("TOMORROW",): "Tomorrow.",
+        },
+    },
+    "5": {
+        "name": "Classroom & Study",
+        "sentence": "OPEN BOOK READ",
+        "target_words": ["OPEN", "BOOK", "READ"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_5.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_5.npy",
+        "threshold": 0.40,
+        "hints": [
+            "OPEN: Palms open outward apart",
+            "BOOK: Flat hands opening together",
+            "READ: V-fingers scanning flat palm",
+        ],
+        "full_translation": "Open the book and start reading.",
+        "partial_translations": {
+            ("OPEN", "BOOK"): "Open the book.",
+            ("BOOK", "READ"): "Read the book.",
+            ("READ",): "Reading.",
+        },
+    },
+    "6": {
+        "name": "Social Communication",
+        "sentence": "LISTEN LOOK TALK",
+        "target_words": ["LISTEN", "LOOK", "TALK"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_6.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_6.npy",
+        "threshold": 0.40,
+        "hints": [
+            "LISTEN: Cupped hand behind ear",
+            "LOOK:   V-sign pointing forward",
+            "TALK:   Index tapping chin/lips",
+        ],
+        "full_translation": "Please listen, look here, and let us talk.",
+        "partial_translations": {
+            ("LISTEN", "LOOK"): "Listen and look.",
+            ("LOOK", "TALK"): "Look and let us talk.",
+            ("TALK",): "Let's talk.",
+        },
+    },
+    "7": {
+        "name": "Health & Staying Safe",
+        "sentence": "BETTER STAY HOME",
+        "target_words": ["BETTER", "STAY", "HOME"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_7.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_7.npy",
+        "threshold": 0.40,
+        "hints": [
+            "BETTER: Flat hand brushing up off chin to thumb",
+            "STAY:   Two Y-hands pressing down",
+            "HOME:   Flat-O tapping mouth then ear",
+        ],
+        "full_translation": "It is better to stay home.",
+        "partial_translations": {
+            ("BETTER",): "It is better.",
+            ("STAY",): "Stay.",
+            ("HOME",): "Home.",
+            ("BETTER", "STAY"): "Better to stay.",
+            ("STAY", "HOME"): "Stay home.",
+        },
+    },
+    "8": {
+        "name": "Agreement & Opinion",
+        "sentence": "YES HAVE SAME",
+        "target_words": ["YES", "HAVE", "SAME"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_8.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_8.npy",
+        "threshold": 0.40,
+        "hints": [
+            "YES:  S-fist nodding up and down",
+            "HAVE: Fingertips touching chest",
+            "SAME: Y-hand sliding side-to-side",
+        ],
+        "full_translation": "Yes, I agree, we have the same thing.",
+        "partial_translations": {
+            ("YES",): "Yes.",
+            ("YES", "HAVE"): "Yes, I have it.",
+            ("HAVE", "SAME"): "We have the same.",
+        },
+    },
+    "9": {
+        "name": "Morning Routine & Wellbeing",
+        "sentence": "WAKE MORNING HAPPY",
+        "target_words": ["WAKE", "MORNING", "HAPPY"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_9.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_9.npy",
+        "threshold": 0.40,
+        "hints": [
+            "WAKE:    Index & thumb opening by eyes",
+            "MORNING: Forearm rising up like the sunrise",
+            "HAPPY:   Open hands patting up on chest",
+        ],
+        "full_translation": "Good morning, wake up happy!",
+        "partial_translations": {
+            ("WAKE",): "Wake up.",
+            ("MORNING",): "Good morning.",
+            ("HAPPY",): "Feeling happy.",
+            ("WAKE", "MORNING"): "Good morning, wake up.",
+            ("MORNING", "HAPPY"): "Good morning, be happy.",
+        },
+    },
+    "0": {
+        "name": "Inquiry & Observation",
+        "sentence": "WHERE SEE GIRL",
+        "target_words": ["WHERE", "SEE", "GIRL"],
+        "model_path": PROJECT_ROOT / "models" / "sign_model_sentence_10.keras",
+        "classes_path": PROJECT_ROOT / "models" / "classes_sentence_10.npy",
+        "threshold": 0.40,
+        "hints": [
+            "WHERE: Open palms shaking side-to-side",
+            "SEE:   V-fingers pointing forward",
+            "GIRL:  Thumb stroking along jawline",
+        ],
+        "full_translation": "Where did you see that girl?",
+        "partial_translations": {
+            ("WHERE", "SEE"): "Where did you see?",
+            ("SEE", "GIRL"): "I see the girl.",
+            ("WHERE", "GIRL"): "Where is the girl?",
+        },
+    },
+}
 
 SEQUENCE_LENGTH = 32
 FEATURES = 225
 
-CONFIDENCE_THRESHOLD = 0.20
-STABILITY_WINDOW = 3
-
-# Time required without a confident sign before auto-stop (3 minutes)
+COOLDOWN_FRAMES = 16
+PREDICTION_INTERVAL = 2
 IDLE_TIMEOUT = 180.0
-
-# Same-sign duplicates are blocked by last_committed_sign.
-TRANSITION_COOLDOWN = 0.45
-
-# Stability required when changing from one word to another
-TRANSITION_WINDOW = 6
-TRANSITION_MIN_COUNT = 4
-
-CAMERA_INDEX = 0
 
 
 # ============================================================
@@ -54,848 +254,604 @@ def ensure_runtime_dir():
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def write_result(
-    sentence,
-    status,
-    current_sign="",
-    confidence=0.0,
-):
+def write_result(sentence, status, current_sign="", confidence=0.0, translation=""):
     ensure_runtime_dir()
-
     data = {
         "sentence": sentence,
+        "translation": translation,
         "status": status,
         "current_sign": current_sign,
         "confidence": float(confidence),
         "timestamp": time.time(),
     }
-
     temp_path = RESULT_PATH.with_suffix(".tmp")
-
     try:
         with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-
         temp_path.replace(RESULT_PATH)
-
     except Exception:
         pass
 
 
-def load_classes():
-    if not CLASSES_PATH.exists():
-        raise FileNotFoundError(
-            f"Classes file not found:\n{CLASSES_PATH}"
-        )
+def resolve_translation(mode_cfg, sentence):
+    """Translates recognized ASL gloss sequence into full natural English meaning."""
+    if not sentence:
+        return ""
+    words = tuple(w.upper() for w in sentence)
+    target_set = set(mode_cfg.get("target_words", []))
+    current_set = set(words)
 
-    classes = np.load(
-        CLASSES_PATH,
-        allow_pickle=True,
-    )
+    # 1. Full sentence match
+    if target_set and target_set.issubset(current_set):
+        return mode_cfg.get("full_translation", "")
 
-    return [str(x) for x in classes]
+    # 2. Check predefined partial translations
+    for pattern, text in mode_cfg.get("partial_translations", {}).items():
+        if set(pattern).issubset(current_set):
+            return text
+
+    # 3. Fallback
+    return " ".join(sentence).capitalize() + "."
 
 
-def normalize_for_model(sequence):
-    """
-    Apply the SAME sequence normalization used during training.
-
-    Input:
-        (32, 225)
-
-    Output:
-        (32, 225)
-    """
-
-    sequence = np.asarray(
-        sequence,
-        dtype=np.float32,
-    )
-
-    if sequence.shape != (
-        SEQUENCE_LENGTH,
-        FEATURES,
-    ):
-        raise ValueError(
-            f"Unexpected sequence shape: "
-            f"{sequence.shape}. "
-            f"Expected "
-            f"({SEQUENCE_LENGTH}, {FEATURES})."
-        )
-
+def speak_sentence(text):
+    if not text:
+        return
     try:
-        normalized = normalize_sequence(
-            sequence
-        )
-    except TypeError:
-        # In case the preprocessing function expects
-        # a different invocation style.
-        normalized = sequence
-
-    normalized = np.asarray(
-        normalized,
-        dtype=np.float32,
-    )
-
-    if normalized.shape != (
-        SEQUENCE_LENGTH,
-        FEATURES,
-    ):
-        normalized = normalized.reshape(
-            SEQUENCE_LENGTH,
-            FEATURES,
-        )
-
-    return normalized
-
-
-def disambiguate_prediction(probabilities, classes, result):
-    return apply_scale_invariant_corroboration(probabilities, classes, result)
-
-
-def get_prediction(model, sequence, classes=None, result=None):
-    """
-    Run model prediction with geometric gesture disambiguation.
-    """
-    model_input = normalize_for_model(sequence)
-    model_input = np.expand_dims(model_input, axis=0)
-
-    probabilities = model.predict(model_input, verbose=0)[0]
-
-    if classes is not None and result is not None:
-        probabilities = disambiguate_prediction(probabilities, classes, result)
-
-    class_index = int(np.argmax(probabilities))
-    confidence = float(probabilities[class_index])
-
-    return class_index, confidence
-
-
-# ============================================================
-# LOAD MODEL
-# ============================================================
-
-print("=" * 70)
-print("SIGNAFLOW AI — LIVE SIGN TO SPEECH")
-print("=" * 70)
-
-print()
-print("Loading V3 model...")
-
-if not MODEL_PATH.exists():
-    raise FileNotFoundError(
-        f"Model not found:\n{MODEL_PATH}"
-    )
-
-model = tf.keras.models.load_model(
-    MODEL_PATH
-)
-
-classes = load_classes()
-
-print(
-    f"Model loaded: {MODEL_PATH.name}"
-)
-
-print(
-    f"Classes loaded: {len(classes)}"
-)
-
-print(
-    f"Input: ({SEQUENCE_LENGTH}, {FEATURES})"
-)
-
-print()
-
-
-# ============================================================
-# CAMERA + MEDIAPIPE
-# ============================================================
-
-extractor = CameraLandmarkExtractor()
-
-if sys.platform == "win32":
-    cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(CAMERA_INDEX)
-else:
-    cap = cv2.VideoCapture(CAMERA_INDEX)
-
-if not cap.isOpened():
-    print("ERROR: Could not open camera.")
-    extractor.landmarker.close()
-    raise SystemExit(1)
-
-print("Camera opened successfully.")
-print()
-print("Recognition started.")
-print()
-print("Make a sign and hold it naturally.")
-print()
-print("Press Q to stop manually.")
-print()
-
-
-# ============================================================
-# STATE
-# ============================================================
-
-sequence_buffer = deque(
-    maxlen=SEQUENCE_LENGTH
-)
-
-prediction_history = deque(
-    maxlen=STABILITY_WINDOW
-)
-
-# Used only when changing from one already-committed word to a
-# different word. This filters brief MAN/MOM-style transition flips.
-transition_history = deque(
-    maxlen=TRANSITION_WINDOW
-)
-
-recognized_words = []
-
-last_committed_sign = None
-last_commit_time = 0.0
-
-last_confident_time = time.time()
-
-current_prediction = ""
-current_confidence = 0.0
-
-status = "RUNNING"
-
-write_result(
-    sentence="",
-    status="RUNNING",
-)
-
-
-# ============================================================
-# MAIN LOOP
-# ============================================================
-
-try:
-
-    while True:
-
-        # ----------------------------------------------------
-        # CAMERA FRAME
-        # ----------------------------------------------------
-
-        ret, frame = cap.read()
-
-        if not ret:
-            print(
-                "Camera frame could not be read."
-            )
-            status = "ERROR"
-            break
-
-        # ----------------------------------------------------
-        # MIRROR CAMERA
-        # ----------------------------------------------------
-
-        frame = cv2.flip(
-            frame,
-            1,
-        )
-
-        # ----------------------------------------------------
-        # EXTRACT LANDMARKS
-        # ----------------------------------------------------
-
-        # IMPORTANT:
-        # extract() returns:
-        #
-        #     features, result
-        #
-        # NOT just features.
-
-        landmarks, result = (
-            extractor.extract(frame)
-        )
-
-        # ----------------------------------------------------
-        # VALIDATE LANDMARK VECTOR
-        # ----------------------------------------------------
-
-        if landmarks is None:
-            landmarks = np.zeros(
-                FEATURES,
-                dtype=np.float32,
-            )
-
-        landmarks = np.asarray(
-            landmarks,
-            dtype=np.float32,
-        )
-
-        if landmarks.shape != (
-            FEATURES,
-        ):
-            landmarks = landmarks.reshape(-1)
-
-            if landmarks.size < FEATURES:
-
-                padded = np.zeros(
-                    FEATURES,
-                    dtype=np.float32,
-                )
-
-                padded[
-                    :landmarks.size
-                ] = landmarks
-
-                landmarks = padded
-
-            elif landmarks.size > FEATURES:
-
-                landmarks = landmarks[
-                    :FEATURES
-                ]
-
-        # ----------------------------------------------------
-        # ADD FRAME TO SEQUENCE
-        # ----------------------------------------------------
-
-        sequence_buffer.append(
-            landmarks
-        )
-
-        # Temporary motion measurement.
-        # This tells us how much the landmarks actually move
-        # between frames, which we will use to distinguish
-        # standing still from an intentional sign.
-        if len(sequence_buffer) >= 2:
-            previous_landmarks = np.asarray(
-                sequence_buffer[-2],
-                dtype=np.float32,
-            )
-
-            current_landmarks = np.asarray(
-                sequence_buffer[-1],
-                dtype=np.float32,
-            )
-
-            motion_value = float(
-                np.mean(
-                    np.abs(
-                        current_landmarks
-                        - previous_landmarks
-                    )
-                )
-            )
+        if sys.platform == "darwin":
+            os.system(f'say "{text}" &')
+        elif sys.platform.startswith("win"):
+            clean_text = text.replace('"', '').replace("'", "")
+            ps_script = f'Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak("{clean_text}");'
+            import subprocess
+            subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script])
         else:
-            motion_value = 0.0
+            import subprocess
+            subprocess.Popen(["espeak", text])
+    except Exception:
+        pass
 
-        # ----------------------------------------------------
-        # TEMPORARY MOTION DIAGNOSTIC
-        # ----------------------------------------------------
-        if len(sequence_buffer) % 30 == 0:
-            print(
-                f"Motion value: {motion_value:.6f}"
-            )
 
-        # ----------------------------------------------------
-        # DRAW MEDIAPIPE LANDMARKS
-        # ----------------------------------------------------
+def load_model_mode(mode_key):
+    cfg = MODELS_CONFIG.get(mode_key, MODELS_CONFIG["1"])
+    model_path = cfg["model_path"]
+    classes_path = cfg["classes_path"]
 
+    if not model_path.exists():
+        print(f"Warning: {model_path.name} not found. Please train models first!")
+
+    print(f"\n[MODEL SWITCH]: Loading Scenario [{mode_key}] - {cfg['name']} ({model_path.name})...")
+    model = tf.keras.models.load_model(str(model_path))
+    classes = np.load(classes_path, allow_pickle=True)
+    classes = [str(c) for c in classes]
+    return model, classes, cfg
+
+
+def safe_read_frame(cap, max_attempts=12, delay=0.06):
+    """Safely reads a frame with warm-up retries to allow USB webcams to power on."""
+    if cap is None:
+        return False, None
+    for attempt in range(max_attempts):
         try:
-            extractor.draw(
-                frame,
-                result,
+            ret, frame = cap.read()
+            if ret and frame is not None and getattr(frame, "size", 0) > 0:
+                return True, frame
+        except (cv2.error, Exception):
+            pass
+        time.sleep(delay)
+    return False, None
+
+
+def open_camera(preferred_index=None):
+    if preferred_index is not None:
+        indices = [preferred_index] + [i for i in [1, 0, 2, 3] if i != preferred_index]
+    elif "CAMERA_INDEX" in os.environ:
+        try:
+            env_idx = int(os.environ["CAMERA_INDEX"])
+            indices = [env_idx] + [i for i in [1, 0, 2, 3] if i != env_idx]
+        except Exception:
+            indices = [1, 0, 2, 3] if sys.platform.startswith("win") else [0, 1, 2, 3]
+    else:
+        # On Windows laptops with an attached camera, index 1 is external USB, index 0 is native/IR
+        indices = [1, 0, 2, 3] if sys.platform.startswith("win") else [0, 1, 2, 3]
+
+    backend_candidates = (
+        [("DirectShow", cv2.CAP_DSHOW), ("Default", None), ("MSMF", cv2.CAP_MSMF)]
+        if sys.platform.startswith("win")
+        else [("Default", None)]
+    )
+
+    print("\nScanning available cameras (auto-detecting attached/native webcams)...", flush=True)
+    for index in indices:
+        for b_name, b_flag in backend_candidates:
+            cap = None
+            try:
+                print(f"  -> Probing Camera Index {index} via {b_name}...", flush=True)
+                cap = cv2.VideoCapture(index, b_flag) if b_flag is not None else cv2.VideoCapture(index)
+                if not cap.isOpened():
+                    if cap:
+                        cap.release()
+                    continue
+
+                # Warm-up / clear initial hardware buffer
+                for _ in range(3):
+                    try:
+                        cap.grab()
+                    except Exception:
+                        pass
+
+                # 1. Test reading with warm-up retries
+                ok, test_frame = safe_read_frame(cap, max_attempts=12, delay=0.06)
+                if not ok:
+                    print(f"    (no frame received from Index {index} via {b_name})", flush=True)
+                    cap.release()
+                    continue
+
+                # 2. Try requesting MJPG on Windows for USB bandwidth efficiency
+                if sys.platform.startswith("win"):
+                    try:
+                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+                    except Exception:
+                        pass
+
+                actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
+                actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
+                cam_desc = "Attached/External USB" if index > 0 else "Native/Camera 0"
+                print(f"[OK] Camera connected successfully: Index {index} [{cam_desc}] via {b_name} ({actual_w}x{actual_h})", flush=True)
+                return cap
+
+            except Exception as e:
+                print(f"    (probe error on Index {index}: {e})", flush=True)
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+
+    return None
+
+
+# ============================================================
+# DRAW HUD (PRESERVED CAMERA INTERFACE)
+# No model name at top | Clickable Stop button | Real English meaning
+# ============================================================
+
+def draw_hud(frame, current_sign, confidence, top3, sentence, fps, buffer_len, latency_ms, mode_cfg, hands_present, english_translation):
+    h, w = frame.shape[:2]
+
+    # Semi-transparent overlay panels
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 115), (16, 18, 26), -1)
+    cv2.rectangle(overlay, (0, h - 110), (w, h), (16, 18, 26), -1)
+    cv2.rectangle(overlay, (w - 260, 125), (w - 10, 275), (22, 26, 36), -1)
+    cv2.addWeighted(overlay, 0.82, frame, 0.18, 0, frame)
+
+    # 1. Header (Clean Title without model name)
+    cv2.putText(
+        frame,
+        "SIGNAFLOW AI - LIVE SIGN INTERPRETATION",
+        (20, 36),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.72,
+        (0, 230, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    # Clickable Stop Recognition Button on Top Right (x: w - 240 to w - 15, y: 15 to 55)
+    cv2.rectangle(frame, (w - 240, 15), (w - 15, 55), (35, 35, 210), -1)
+    cv2.rectangle(frame, (w - 240, 15), (w - 15, 55), (90, 90, 255), 1)
+    cv2.putText(
+        frame,
+        "[STOP RECOGNITION]",
+        (w - 228, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    # 2. Performance Stats & Hands Status
+    hands_str = "HANDS: DETECTED" if hands_present else "HANDS: NONE (IDLE)"
+    hands_color = (0, 255, 120) if hands_present else (120, 120, 120)
+    perf_text = f"FPS: {fps:.1f}  |  LATENCY: {latency_ms:.1f}ms  |  BUF: {buffer_len}/{SEQUENCE_LENGTH}  |  "
+    cv2.putText(
+        frame,
+        perf_text,
+        (20, 64),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (180, 190, 200),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        hands_str,
+        (380, 64),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        hands_color,
+        2,
+        cv2.LINE_AA,
+    )
+
+    # 3. Active Detected Sign
+    if not hands_present:
+        sign_text = "STATE: IDLE (Raise hand to sign)"
+        sign_color = (130, 130, 130)
+    elif current_sign and confidence >= mode_cfg["threshold"]:
+        sign_color = (0, 255, 120) if confidence >= 0.70 else (0, 220, 255)
+        sign_text = f"ACTIVE SIGN: {current_sign.upper()} ({confidence * 100:.1f}%)"
+    else:
+        sign_color = (180, 180, 180)
+        sign_text = "STATE: LISTENING..."
+
+    cv2.putText(
+        frame,
+        sign_text,
+        (20, 98),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.72,
+        sign_color,
+        2,
+        cv2.LINE_AA,
+    )
+
+    # 4. Top-3 Predictions (Right Panel)
+    cv2.putText(
+        frame,
+        "TOP PREDICTIONS",
+        (w - 250, 148),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (255, 200, 100),
+        1,
+        cv2.LINE_AA,
+    )
+    for i, (name, prob) in enumerate(top3):
+        color = (0, 255, 120) if i == 0 and prob >= mode_cfg["threshold"] and hands_present else (200, 200, 200)
+        cv2.putText(
+            frame,
+            f"{i+1}. {name[:12]:<12} {prob*100:4.1f}%",
+            (w - 250, 178 + i * 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+    # 6. Composed Words and English Meaning (Bottom Panel)
+    cv2.putText(
+        frame,
+        "RECOGNIZED WORDS:",
+        (20, h - 72),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (150, 200, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    sentence_str = " ".join(sentence) if sentence else "(Perform sign gestures...)"
+    sentence_color = (0, 255, 220) if sentence else (130, 130, 130)
+    cv2.putText(
+        frame,
+        sentence_str[:55],
+        (200, h - 71),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        sentence_color,
+        2,
+        cv2.LINE_AA,
+    )
+
+    cv2.putText(
+        frame,
+        "ENGLISH MEANING:",
+        (20, h - 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (100, 210, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    trans_str = f'"{english_translation}"' if english_translation else "(Awaiting signs...)"
+    trans_color = (255, 255, 255) if english_translation else (130, 130, 130)
+    cv2.putText(
+        frame,
+        trans_str[:60],
+        (200, h - 34),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.72,
+        trans_color,
+        2,
+        cv2.LINE_AA,
+    )
+
+    # 7. Navigation Controls (Bottom Right)
+    cv2.putText(
+        frame,
+        "[1-9, 0] Presets  |  [C] Clear  |  [S] Speak  |  Click [Stop] / [Q]",
+        (w - 530, h - 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (160, 170, 185),
+        1,
+        cv2.LINE_AA,
+    )
+
+
+# ============================================================
+# MAIN LIVE CAMERA WORKFLOW
+# ============================================================
+
+def main():
+    print("=" * 70)
+    print("SIGNAFLOW AI - LIVE SIGN RECOGNITION (10 HIGH-PRECISION MODELS)")
+    print("=" * 70)
+
+    # Initial scenario (supports CLI argument or defaults to 1)
+    current_mode_key = "1"
+    if len(sys.argv) > 1 and sys.argv[1] in MODELS_CONFIG:
+        current_mode_key = sys.argv[1]
+
+    # Camera index (supports --camera <index> or CAMERA_INDEX env var)
+    cam_index = None
+    for i, arg in enumerate(sys.argv):
+        if arg == "--camera" and i + 1 < len(sys.argv):
+            try:
+                cam_index = int(sys.argv[i + 1])
+            except ValueError:
+                pass
+
+    model, classes, mode_cfg = load_model_mode(current_mode_key)
+
+    print("\nInitializing MediaPipe Holistic Landmarker...")
+    extractor = CameraLandmarkExtractor()
+
+    cap = open_camera(preferred_index=cam_index)
+    if cap is None:
+        write_result("", "ERROR", "", 0.0)
+        raise RuntimeError("Could not open any webcam. Please check camera connections and permissions.")
+
+    WINDOW_NAME = "SignaFlow AI - Live Sign Recognition"
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, 1280, 720)
+    try:
+        cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
+        if sys.platform == "darwin":
+            os.system(f'osascript -e \'tell application "System Events" to set frontmost of first process whose unix id is {os.getpid()} to true\' 2>/dev/null &')
+    except Exception:
+        pass
+
+    # Stop flag and mouse callback for on-screen stop button
+    stop_requested = [False]
+
+    def on_mouse_click(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            w_cur = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280
+            # Matches button rectangle: (w - 240, 15) to (w - 15, 55)
+            if (w_cur - 240) <= x <= (w_cur - 15) and 15 <= y <= 55:
+                print("\n[BUTTON CLICKED]: Stop Recognition button clicked on camera.")
+                stop_requested[0] = True
+
+    cv2.setMouseCallback(WINDOW_NAME, on_mouse_click)
+
+    sequence_buffer = deque(maxlen=SEQUENCE_LENGTH)
+    recent_predictions = deque(maxlen=4)
+    sentence = []
+    last_committed_sign = None
+    cooldown = 0
+
+    frame_count = 0
+    fps = 0.0
+    latency_ms = 0.0
+    fps_timer = time.time()
+    fps_frame_counter = 0
+
+    current_sign = ""
+    current_conf = 0.0
+    top3 = []
+
+    last_confident_time = time.time()
+    status = "RUNNING"
+
+    write_result(
+        sentence="",
+        status="RUNNING",
+        current_sign="",
+        confidence=0.0,
+        translation="",
+    )
+
+    print("\n" + "=" * 70)
+    print("LIVE RECOGNITION RUNNING")
+    print(f"Active Scenario [{current_mode_key}]: {mode_cfg['name']}")
+    print(f"Target sentence: {mode_cfg['sentence']}")
+    print("=" * 70 + "\n")
+
+    failed_read_count = 0
+    try:
+        while True:
+            # Check mouse stop click
+            if stop_requested[0]:
+                status = "STOPPED"
+                break
+
+            try:
+                ok, frame = cap.read()
+            except (cv2.error, Exception) as read_err:
+                failed_read_count += 1
+                if failed_read_count > 30:
+                    status = "ERROR"
+                    print(f"\n[CAMERA STREAM ERROR]: {read_err}")
+                    break
+                time.sleep(0.03)
+                continue
+
+            if not ok or frame is None or getattr(frame, "size", 0) == 0:
+                failed_read_count += 1
+                if failed_read_count > 30:
+                    status = "ERROR"
+                    break
+                time.sleep(0.03)
+                continue
+            failed_read_count = 0
+
+            frame_count += 1
+            fps_frame_counter += 1
+            frame = cv2.flip(frame, 1)
+
+            # 1. Extract landmarks
+            features, result = extractor.extract(frame)
+            sequence_buffer.append(features)
+
+            hands_present = bool(result.left_hand_landmarks or result.right_hand_landmarks)
+            try:
+                extractor.draw(frame, result)
+            except Exception:
+                pass
+
+            # 2. Run inference
+            if len(sequence_buffer) == SEQUENCE_LENGTH and (frame_count % PREDICTION_INTERVAL == 0):
+                if hands_present:
+                    seq_array = np.asarray(sequence_buffer, dtype=np.float32)
+                    seq_norm = normalize_sequence(seq_array)
+                    input_tensor = np.expand_dims(seq_norm, axis=0)
+
+                    t0 = time.time()
+                    raw_probs = model(input_tensor, training=False).numpy()[0]
+                    latency_ms = (time.time() - t0) * 1000
+
+                    # Use pure calibrated model probabilities directly
+                    probs = raw_probs
+
+                    top_indices = np.argsort(probs)[::-1][:min(3, len(classes))]
+                    top3 = [(classes[idx], float(probs[idx])) for idx in top_indices]
+
+                    top_idx = top_indices[0]
+                    current_conf = float(probs[top_idx])
+                    current_sign = classes[top_idx]
+
+                    if current_conf >= mode_cfg["threshold"]:
+                        recent_predictions.append(current_sign)
+                        last_confident_time = time.time()
+                    else:
+                        recent_predictions.append(None)
+
+                    if cooldown > 0:
+                        cooldown -= 1
+                    else:
+                        valid = [p for p in recent_predictions if p is not None]
+                        if len(valid) >= 2:
+                            candidate, count = Counter(valid).most_common(1)[0]
+                            if count >= 2:
+                                if candidate != last_committed_sign:
+                                    sentence.append(candidate.upper())
+                                    last_committed_sign = candidate
+                                    cooldown = COOLDOWN_FRAMES
+                                    eng = resolve_translation(mode_cfg, sentence)
+                                    print(f"[COMMITTED]: {candidate.upper()} ({current_conf * 100:.1f}%) -> {eng}")
+                                    speak_sentence(candidate)
+                else:
+                    current_sign = ""
+                    current_conf = 0.0
+                    recent_predictions.clear()
+                    latency_ms = 0.0
+
+            # Calculate FPS
+            elapsed = time.time() - fps_timer
+            if elapsed >= 0.5:
+                fps = fps_frame_counter / elapsed
+                fps_frame_counter = 0
+                fps_timer = time.time()
+
+            # Auto-stop after IDLE_TIMEOUT seconds
+            if time.time() - last_confident_time >= IDLE_TIMEOUT:
+                status = "AUTO_STOPPED"
+                break
+
+            current_translation = resolve_translation(mode_cfg, sentence)
+
+            # Sync with Streamlit UI
+            write_result(
+                sentence=" ".join(sentence),
+                status="RUNNING",
+                current_sign=current_sign,
+                confidence=current_conf,
+                translation=current_translation,
             )
+
+            # Draw HUD
+            draw_hud(
+                frame,
+                current_sign,
+                current_conf,
+                top3,
+                sentence,
+                fps,
+                len(sequence_buffer),
+                latency_ms,
+                mode_cfg,
+                hands_present,
+                current_translation,
+            )
+
+            cv2.imshow(WINDOW_NAME, frame)
+
+            # Keyboard controls
+            key = cv2.waitKey(1) & 0xFF
+            if key in [ord("q"), ord("Q"), 27]:
+                print("\nExiting live recognition...")
+                status = "STOPPED"
+                break
+            elif key in [ord("c"), ord("C")]:
+                sentence.clear()
+                last_committed_sign = None
+                print("[SENTENCE CLEARED]")
+            elif key in [ord("s"), ord("S")]:
+                spoken = current_translation if current_translation else " ".join(sentence)
+                print(f"[SPEAKING]: {spoken}")
+                speak_sentence(spoken)
+            else:
+                char_key = chr(key) if 0 <= key <= 127 else ""
+                target_mode = None
+                if char_key in [str(i) for i in range(1, 10)]:
+                    target_mode = char_key
+                elif char_key == "0":
+                    target_mode = "0"
+
+                if target_mode and target_mode in MODELS_CONFIG:
+                    if target_mode != current_mode_key:
+                        current_mode_key = target_mode
+                        model, classes, mode_cfg = load_model_mode(current_mode_key)
+                        sequence_buffer.clear()
+                        recent_predictions.clear()
+                        sentence.clear()
+                        last_committed_sign = None
+                        top3 = []
+                        print(f"\nSwitched to Scenario [{current_mode_key}]: {mode_cfg['name']}")
+
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        try:
+            extractor.landmarker.close()
         except Exception:
             pass
 
-        # ----------------------------------------------------
-        # DEFAULT DISPLAY
-        # ----------------------------------------------------
-
-        display_sign = (
-            current_prediction
-            if current_confidence
-            >= CONFIDENCE_THRESHOLD
-            else "Waiting..."
-        )
-
-        # ----------------------------------------------------
-        # MODEL PREDICTION
-        # ----------------------------------------------------
-
-        if (
-            len(sequence_buffer)
-            == SEQUENCE_LENGTH
-        ):
-
-            sequence = np.asarray(
-                sequence_buffer,
-                dtype=np.float32,
-            )
-
-            try:
-
-                class_index, confidence = get_prediction(
-                    model,
-                    sequence,
-                    classes=classes,
-                    result=result,
-                )
-
-                if (
-                    class_index
-                    < len(classes)
-                ):
-
-                    prediction = (
-                        classes[
-                            class_index
-                        ]
-                    )
-
-                else:
-
-                    prediction = ""
-
-                current_prediction = (
-                    prediction
-                )
-
-                current_confidence = (
-                    confidence
-                )
-
-            except Exception as e:
-
-                print(
-                    "\nPrediction error:",
-                    e,
-                )
-
-                current_prediction = ""
-                current_confidence = 0.0
-
-        # ----------------------------------------------------
-        # CONFIDENT SIGN
-        # ----------------------------------------------------
-
-        if (
-            current_prediction
-            and current_confidence
-            >= CONFIDENCE_THRESHOLD
-        ):
-
-            # Any confident prediction means
-            # the user is actively signing.
-            #
-            # Therefore a sign being held for 8 or
-            # 10 seconds will NOT trigger idle timeout.
-
-            last_confident_time = (
-                time.time()
-            )
-
-            now = time.time()
-
-            # ------------------------------------------------
-            # FIRST SIGN / NORMAL STABILITY
-            # ------------------------------------------------
-
-            # If there is no previously committed word, keep the
-            # original 6-of-6 behavior. This makes the first sign
-            # easy to recognize and avoids over-filtering HELLO,
-            # MOM, etc.
-
-            if last_committed_sign is None:
-
-                prediction_history.append(
-                    current_prediction
-                )
-
-                if (
-                    len(prediction_history)
-                    == STABILITY_WINDOW
-                ):
-
-                    counts = {}
-
-                    for word in prediction_history:
-                        counts[word] = (
-                            counts.get(word, 0)
-                            + 1
-                        )
-
-                    stable_sign = max(
-                        counts,
-                        key=counts.get,
-                    )
-
-                    stable_count = counts[
-                        stable_sign
-                    ]
-
-                    if (
-                        stable_count
-                        == STABILITY_WINDOW
-                    ):
-
-                        recognized_words.append(
-                            stable_sign
-                        )
-
-                        last_committed_sign = (
-                            stable_sign
-                        )
-
-                        last_commit_time = now
-
-                        sentence = " ".join(
-                            recognized_words
-                        )
-
-                        print(
-                            f"\n✓ COMMITTED: "
-                            f"{stable_sign.upper()}"
-                        )
-
-                        print(
-                            f"Sentence: "
-                            f"{sentence}"
-                        )
-
-                        write_result(
-                            sentence=sentence,
-                            status="RUNNING",
-                            current_sign=stable_sign,
-                            confidence=current_confidence,
-                        )
-
-                        prediction_history.clear()
-                        transition_history.clear()
-
-            # ------------------------------------------------
-            # NEXT SIGN / TRANSITION FILTER
-            # ------------------------------------------------
-
-            else:
-
-                # Never commit the same word again while it is
-                # being held. Only collect a candidate that differs
-                # from the last committed word.
-                if (
-                    current_prediction
-                    != last_committed_sign
-                    and (
-                        now - last_commit_time
-                        >= TRANSITION_COOLDOWN
-                    )
-                ):
-
-                    transition_history.append(
-                        current_prediction
-                    )
-
-                    if (
-                        len(transition_history)
-                        == TRANSITION_WINDOW
-                    ):
-
-                        transition_counts = {}
-
-                        for word in transition_history:
-                            transition_counts[word] = (
-                                transition_counts.get(word, 0)
-                                + 1
-                            )
-
-                        candidate_sign = max(
-                            transition_counts,
-                            key=transition_counts.get,
-                        )
-
-                        candidate_count = (
-                            transition_counts[
-                                candidate_sign
-                            ]
-                        )
-
-                        # A different sign must dominate 10 of
-                        # the last 12 predictions. A short transition
-                        # such as MAN -> MOM should therefore not
-                        # become an extra sentence word.
-
-                        if (
-                            candidate_sign
-                            != last_committed_sign
-                            and candidate_count
-                            >= TRANSITION_MIN_COUNT
-                        ):
-
-                            recognized_words.append(
-                                candidate_sign
-                            )
-
-                            last_committed_sign = (
-                                candidate_sign
-                            )
-
-                            last_commit_time = now
-
-                            sentence = " ".join(
-                                recognized_words
-                            )
-
-                            print(
-                                f"\n✓ COMMITTED: "
-                                f"{candidate_sign.upper()}"
-                            )
-
-                            print(
-                                f"Sentence: "
-                                f"{sentence}"
-                            )
-
-                            write_result(
-                                sentence=sentence,
-                                status="RUNNING",
-                                current_sign=candidate_sign,
-                                confidence=current_confidence,
-                            )
-
-                            transition_history.clear()
-                            prediction_history.clear()
-
-                else:
-                    # Still holding the previous sign or still inside
-                    # the short transition cooldown.
-                    transition_history.clear()
-
-        else:
-
-            # ------------------------------------------------
-            # NO CONFIDENT SIGN
-            # ------------------------------------------------
-
-            prediction_history.clear()
-
-            current_prediction = ""
-
-            current_confidence = 0.0
-
-            # A genuine low-confidence/release period makes the
-            # next occurrence of the same sign eligible again.
-            #
-            # We do NOT immediately reset on one weak frame because
-            # that would make noisy tracking create duplicate words.
-
-            if (
-                last_committed_sign is not None
-                and (
-                    time.time()
-                    - last_confident_time
-                    >= 0.45
-                )
-            ):
-                last_committed_sign = None
-                transition_history.clear()
-                prediction_history.clear()
-
-        # ----------------------------------------------------
-        # AUTO STOP AFTER 5 SEC OF NO CONFIDENT SIGN
-        # ----------------------------------------------------
-
-        idle_time = (
-            time.time()
-            - last_confident_time
-        )
-
-        if idle_time >= IDLE_TIMEOUT:
-
-            print()
-            print(
-                "No confident sign detected "
-                f"for {IDLE_TIMEOUT:.0f} seconds."
-            )
-
-            status = "AUTO_STOPPED"
-
-            break
-
-        # ----------------------------------------------------
-        # UI TEXT
-        # ----------------------------------------------------
-
-        sentence = " ".join(
-            recognized_words
-        )
-
-        cv2.rectangle(
-            frame,
-            (0, 0),
-            (frame.shape[1], 155),
-            (0, 0, 0),
-            -1,
-        )
-
-        cv2.putText(
-            frame,
-            "SIGNAFLOW AI",
-            (20, 32),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        cv2.putText(
-            frame,
-            f"Sign: {display_sign.upper()}",
-            (20, 68),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.75,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        cv2.putText(
-            frame,
-            f"Confidence: "
-            f"{current_confidence * 100:.1f}%",
-            (20, 98),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        cv2.putText(
-            frame,
-            f"Idle: {idle_time:.1f}s / "
-            f"{IDLE_TIMEOUT:.0f}s",
-            (20, 128),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        # ----------------------------------------------------
-        # SENTENCE
-        # ----------------------------------------------------
-
-        sentence_display = (
-            sentence
-            if sentence
-            else "Start signing..."
-        )
-
-        cv2.putText(
-            frame,
-            f"Sentence: {sentence_display}",
-            (20, frame.shape[0] - 25),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        # ----------------------------------------------------
-        # SHOW CAMERA
-        # ----------------------------------------------------
-
-        cv2.imshow(
-            "SignaFlow AI - Live Recognition",
-            frame,
-        )
-
-        # ----------------------------------------------------
-        # MANUAL STOP
-        # ----------------------------------------------------
-
-        key = cv2.waitKey(1) & 0xFF
-
-        if key == ord("q"):
-
-            print()
-            print(
-                "Manual stop requested."
-            )
-
-            status = "STOPPED"
-
-            break
-
-        # ----------------------------------------------------
-        # UPDATE RUNTIME RESULT
-        # ----------------------------------------------------
-
         write_result(
-            sentence=sentence,
-            status="RUNNING",
-            current_sign=current_prediction,
-            confidence=current_confidence,
+            sentence=" ".join(sentence),
+            status="STOPPED",
+            current_sign="",
+            confidence=0.0,
+            translation=resolve_translation(mode_cfg, sentence),
         )
+        print("Exiting live recognition.")
+        print("Live recognition ended.")
 
 
-finally:
-
-    # ========================================================
-    # CLEANUP
-    # ========================================================
-
-    cap.release()
-
-    cv2.destroyAllWindows()
-
-    try:
-        extractor.landmarker.close()
-    except Exception:
-        pass
-
-    final_sentence = " ".join(
-        recognized_words
-    )
-
-    write_result(
-        sentence=final_sentence,
-        status=status,
-        current_sign="",
-        confidence=0.0,
-    )
-
-    print()
-    print("=" * 70)
-    print("RECOGNITION FINISHED")
-    print("=" * 70)
-
-    print()
-    print(
-        f"Status: {status}"
-    )
-
-    print()
-
-    if final_sentence:
-
-        print(
-            "Recognized sentence:"
-        )
-
-        print(
-            final_sentence
-        )
-
-    else:
-
-        print(
-            "No signs were recognized."
-        )
-
-    print()
+if __name__ == "__main__":
+    main()

@@ -15,9 +15,13 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import (
 # CONFIGURATION
 # ============================================================
 
-MODEL_PATH = (
-    "models/mediapipe/holistic_landmarker.task"
-)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+candidate_models = [
+    PROJECT_ROOT / "models" / "mediapipe" / "holistic_landmarker.task",
+    PROJECT_ROOT / "models" / "holistic_landmarker.task",
+]
+MODEL_PATH = next((p for p in candidate_models if p.exists()), candidate_models[0])
 
 FEATURES = 225
 
@@ -372,15 +376,33 @@ if __name__ == "__main__":
         CameraLandmarkExtractor()
     )
 
-    camera = cv2.VideoCapture(0)
+    import sys
+    camera = None
+    indices = [0, 1, 2]
+    backend_candidates = (
+        [("DirectShow", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF), ("Default", None)]
+        if sys.platform.startswith("win")
+        else [("Default", None)]
+    )
+    for idx in indices:
+        for b_name, b_flag in backend_candidates:
+            try:
+                cap = cv2.VideoCapture(idx, b_flag) if b_flag is not None else cv2.VideoCapture(idx)
+                if cap.isOpened():
+                    ret, test_f = cap.read()
+                    if ret and test_f is not None and test_f.size > 0:
+                        camera = cap
+                        print(f"Connected to camera {idx} ({b_name})")
+                        break
+                    cap.release()
+            except Exception:
+                pass
+        if camera is not None:
+            break
 
-    if not camera.isOpened():
-
+    if camera is None:
         extractor.close()
-
-        raise RuntimeError(
-            "Could not open webcam."
-        )
+        raise RuntimeError("Could not open webcam. Ensure camera access is allowed in Windows Settings.")
 
     print(
         "\nCamera opened."

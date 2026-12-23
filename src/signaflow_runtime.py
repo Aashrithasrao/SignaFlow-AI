@@ -1,9 +1,11 @@
-from pathlib import Path
+from __future__ import annotations
 
 import base64
 import hashlib
 import json
 import subprocess
+import sys
+from pathlib import Path
 
 import speech_recognition as sr
 
@@ -81,19 +83,18 @@ def find_sign_video(word: str):
     )
 
     candidates = [
-
-        # Preferred cleaned video
-        folder
-        / f"{folder_word}_clean.mp4",
-
-        # Original video
-        folder
-        / f"{folder_word}.mp4",
-
-        # Clean-folder fallback
+        # Clean-folder direct lookup (all self-contained clean videos)
         SIGNS_DIR
         / "clean"
         / f"{folder_word}_clean.mp4",
+
+        # Preferred cleaned video in subfolder
+        folder
+        / f"{folder_word}_clean.mp4",
+
+        # Original video in subfolder
+        folder
+        / f"{folder_word}.mp4",
     ]
 
     for candidate in candidates:
@@ -504,39 +505,45 @@ def text_to_speech(
     )
 
     if not wav_path.exists():
-
-        subprocess.run(
-
-            [
-                "say",
-                "-o",
-                str(aiff_path),
-                text,
-            ],
-
-            check=True,
-        )
-
-        subprocess.run(
-
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(aiff_path),
-                "-ar",
-                "44100",
-                "-ac",
-                "1",
-                str(wav_path),
-            ],
-
-            check=True,
-
-            stdout=subprocess.PIPE,
-
-            stderr=subprocess.PIPE,
-        )
+        if sys.platform == "darwin":
+            subprocess.run(
+                [
+                    "say",
+                    "-o",
+                    str(aiff_path),
+                    text,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(aiff_path),
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "1",
+                    str(wav_path),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        elif sys.platform.startswith("win"):
+            clean_text = text.replace('"', '').replace("'", "")
+            win_wav = str(wav_path).replace('/', '\\')
+            ps_script = (
+                f'Add-Type -AssemblyName System.Speech; '
+                f'$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; '
+                f'$s.SetOutputToWaveFile("{win_wav}"); '
+                f'$s.Speak("{clean_text}"); '
+                f'$s.Dispose();'
+            )
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script], check=True)
+        else:
+            subprocess.run(["espeak", "-w", str(wav_path), text], check=True)
 
     return wav_path
 

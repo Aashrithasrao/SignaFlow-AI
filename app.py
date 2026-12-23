@@ -1,6 +1,7 @@
 import base64
 import html
 import json
+import os
 import subprocess
 import sys
 import time
@@ -69,7 +70,7 @@ if CSS_PATH.exists():
 # SIGN → SPEECH BACKEND
 # ============================================================
 
-def start_sign_recognition():
+def start_sign_recognition(scenario_key="1"):
 
     try:
 
@@ -112,26 +113,54 @@ def start_sign_recognition():
                 return
 
         win_python = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+        win_python2 = PROJECT_ROOT / "venv" / "Scripts" / "python.exe"
         unix_python = PROJECT_ROOT / ".venv" / "bin" / "python"
+        unix_python2 = PROJECT_ROOT / "venv" / "bin" / "python"
         if win_python.exists():
             executable = str(win_python)
+        elif win_python2.exists():
+            executable = str(win_python2)
         elif unix_python.exists():
             executable = str(unix_python)
+        elif unix_python2.exists():
+            executable = str(unix_python2)
         else:
             executable = sys.executable
 
+        log_file = PROJECT_ROOT / "runtime" / "camera_live.log"
+        log_fp = open(log_file, "w", encoding="utf-8")
+
+        cmd = [
+            executable,
+            "-u",
+            "-m",
+            "src.sign_to_speech_live",
+        ]
+        if scenario_key:
+            cmd.append(str(scenario_key))
+
+        child_env = os.environ.copy()
+        child_env["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
+        child_env["OPENCV_VIDEOIO_PRIORITY_MSMF"] = "0"
+
+        popen_kwargs = {
+            "cwd": str(PROJECT_ROOT),
+            "stdout": log_fp,
+            "stderr": subprocess.STDOUT,
+            "env": child_env,
+        }
+        if sys.platform.startswith("win"):
+            # CREATE_NEW_CONSOLE ensures GUI/OpenCV windows can render properly when launched from a background web server
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+
         process = subprocess.Popen(
-            [
-                executable,
-                "-m",
-                "src.sign_to_speech_live",
-            ],
-            cwd=str(PROJECT_ROOT),
+            cmd,
+            **popen_kwargs,
         )
 
         st.session_state.sign_process = process
-
         st.session_state.sign_running = True
+        st.session_state.last_camera_error = ""
 
     except Exception as e:
 
@@ -189,11 +218,32 @@ def check_sign_process():
 
         st.session_state.sign_running = False
 
+        if process.returncode == 0:
+            st.session_state.last_camera_error = ""
+            return
+
+        log_file = PROJECT_ROOT / "runtime" / "camera_live.log"
+        if log_file.exists():
+            try:
+                content = log_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if (
+                    content
+                    and "Live recognition ended." not in content
+                    and "Exiting live recognition" not in content
+                    and "[BUTTON CLICKED]" not in content
+                ):
+                    st.session_state.last_camera_error = content[-600:]
+                else:
+                    st.session_state.last_camera_error = ""
+            except Exception:
+                pass
+
 
 def read_sign_result():
 
     default = {
         "sentence": "",
+        "translation": "",
         "status": "STOPPED",
         "current_sign": "",
         "confidence": 0.0,
@@ -224,6 +274,10 @@ def read_sign_result():
         return {
             "sentence": data.get(
                 "sentence",
+                "",
+            ),
+            "translation": data.get(
+                "translation",
                 "",
             ),
             "status": data.get(
@@ -321,84 +375,57 @@ def resolve_video_path(item):
     # Plain Path
     # --------------------------------------------------------
 
-    if isinstance(
-        item,
-        Path,
-    ):
-
-        path = item
-
-        if not path.is_absolute():
-
-            path = PROJECT_ROOT / path
-
-        if path.exists():
-
-            return path
-
+def resolve_video_path(item):
+    if item is None:
         return None
 
-
-    # --------------------------------------------------------
-    # Plain string
-    # --------------------------------------------------------
-
-    if isinstance(
-        item,
-        str,
-    ):
-
-        path = Path(item)
-
-        if not path.is_absolute():
-
-            path = PROJECT_ROOT / path
-
-        if path.exists():
-
-            return path
-
-        return None
-
-
-    # --------------------------------------------------------
-    # Dictionary
-    # --------------------------------------------------------
-
-    if isinstance(
-        item,
-        dict,
-    ):
-
-        possible_keys = [
+    # Handle dictionary
+    if isinstance(item, dict):
+        for key in [
             "path",
             "video",
             "video_path",
+            "asset",
             "asset_path",
             "file",
             "file_path",
             "filepath",
-        ]
+        ]:
+            val = item.get(key)
+            if val is not None:
+                res = resolve_video_path(val)
+                if res is not None:
+                    return res
 
-        for key in possible_keys:
-
-            value = item.get(key)
-
-            if value is None:
-                continue
-
-            # Recursive handling.
-
-            resolved = resolve_video_path(
-                value
-            )
-
-            if resolved is not None:
-
-                return resolved
-
+        word = item.get("word") or item.get("letter") or item.get("sign")
+        if word:
+            res = resolve_video_path(str(word))
+            if res is not None:
+                return res
         return None
 
+    candidate_str = str(item).replace("\\", "/").strip()
+    if not candidate_str:
+        return None
+
+    p = Path(candidate_str)
+    stem = p.stem.lower().replace("_clean", "")
+
+    candidates = [
+        p,
+        PROJECT_ROOT / candidate_str,
+        PROJECT_ROOT / "signs" / "clean" / f"{stem}_clean.mp4",
+        PROJECT_ROOT / "signs" / stem / f"{stem}_clean.mp4",
+        PROJECT_ROOT / "signs" / stem / f"{stem}.mp4",
+        PROJECT_ROOT / "signs" / "fingerspelling" / f"{stem.upper()}.mp4",
+    ]
+
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.is_file():
+                return cand.resolve()
+        except Exception:
+            pass
 
     return None
 
@@ -1468,6 +1495,11 @@ else:
         "",
     )
 
+    translation = result.get(
+        "translation",
+        "",
+    )
+
     current_sign = result.get(
         "current_sign",
         "",
@@ -1620,7 +1652,6 @@ else:
             gap="small",
         )
 
-
         with start_col:
 
             if st.button(
@@ -1633,10 +1664,9 @@ else:
                 ),
             ):
 
-                start_sign_recognition()
+                start_sign_recognition(scenario_key="1")
 
                 st.rerun()
-
 
         with stop_col:
 
@@ -1652,6 +1682,13 @@ else:
                 stop_sign_recognition()
 
                 st.rerun()
+
+        if st.session_state.get("last_camera_error"):
+            st.error(
+                f"Camera stopped unexpectedly:\n```\n{st.session_state.last_camera_error}\n```\nTip: On Windows, run `run_camera.bat` directly in Command Prompt / PowerShell. On macOS, run `./run_camera.sh`."
+            )
+        else:
+            st.caption("Tip: If the camera window doesn't appear, run `run_camera.bat` (Windows) or `./run_camera.sh` (macOS) in your terminal.")
 
 
     # ========================================================
@@ -1693,10 +1730,18 @@ else:
                 str(sentence)
                 if sentence
                 else
-                "Your recognized sentence will appear here."
+                "—"
             )
         )
 
+        safe_translation = html.escape(
+            (
+                str(translation)
+                if translation
+                else
+                "Your English translation will appear here."
+            )
+        )
 
         confidence_percent = (
             max(
@@ -1710,7 +1755,6 @@ else:
             )
             * 100
         )
-
 
         st.html(
             f"""
@@ -1736,7 +1780,6 @@ else:
 
                 </div>
 
-
                 <div class="sf-recognition">
 
                     <div class="sf-panel-label">
@@ -1754,20 +1797,33 @@ else:
 
                 </div>
 
-
                 <div class="sf-transcript">
 
                     <div class="sf-panel-label">
-                        SENTENCE
+                        RECOGNIZED WORDS
                     </div>
 
                     <div style="
-                        margin-top:8px;
-                        color:#b8bdc7;
+                        margin-top:6px;
+                        color:#00e6ff;
+                        font-size:20px;
+                        font-weight:600;
+                        letter-spacing:0.5px;
+                    ">
+                        {safe_sentence}
+                    </div>
+
+                    <div class="sf-panel-label" style="margin-top:14px;">
+                        ENGLISH SENTENCE
+                    </div>
+
+                    <div style="
+                        margin-top:6px;
+                        color:#ffffff;
                         font-size:18px;
                         line-height:1.5;
                     ">
-                        {safe_sentence}
+                        {safe_translation}
                     </div>
 
                 </div>
@@ -1776,12 +1832,13 @@ else:
             """
         )
 
-
         # ====================================================
         # SPEAK SENTENCE
         # ====================================================
 
-        if sentence:
+        spoken_text = translation if translation else sentence
+
+        if spoken_text:
 
             if st.button(
                 "🔊 Speak Sentence",
@@ -1802,10 +1859,9 @@ else:
 
                         audio_path = (
                             text_to_speech(
-                                sentence
+                                spoken_text
                             )
                         )
-
 
                     if audio_path:
 
@@ -1822,14 +1878,12 @@ else:
                             "Could not generate speech."
                         )
 
-
                 except Exception as e:
 
                     st.error(
                         "Text-to-speech failed: "
                         + str(e)
                     )
-
 
         else:
 
